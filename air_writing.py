@@ -1,45 +1,86 @@
 ﻿# air_writing.py
+import os
+import time
+import urllib.request
+
 import cv2
 import numpy as np
 import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 
 
-def get_fingers_up(hand_landmarks, handedness_label):
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/latest/hand_landmarker.task"
+)
+MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
+MODEL_PATH = os.path.join(MODEL_DIR, "hand_landmarker.task")
+
+
+def ensure_model():
+    if os.path.exists(MODEL_PATH):
+        return True
+
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    try:
+        print("Downloading hand landmarker model...")
+        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+        print("Model saved to:", MODEL_PATH)
+        return True
+    except Exception as exc:
+        print("Error: could not download model.")
+        print(exc)
+        print("Download it manually and place it at:", MODEL_PATH)
+        print("Model URL:", MODEL_URL)
+        return False
+
+
+def create_landmarker():
+    base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
+    options = vision.HandLandmarkerOptions(
+        base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=1,
+        min_hand_detection_confidence=0.7,
+        min_hand_presence_confidence=0.7,
+        min_tracking_confidence=0.6,
+    )
+    return vision.HandLandmarker.create_from_options(options)
+
+
+def get_fingers_up(landmarks, handedness_label):
     """
     Returns a list of booleans for [thumb, index, middle, ring, pinky].
     True means the finger is considered "up".
     """
-    lm = hand_landmarks.landmark
-
-    fingers = []
-
     # Thumb: horizontal comparison depends on left/right hand
     if handedness_label == "Right":
-        fingers.append(lm[4].x > lm[3].x)
+        thumb_up = landmarks[4].x > landmarks[3].x
     else:
-        fingers.append(lm[4].x < lm[3].x)
+        thumb_up = landmarks[4].x < landmarks[3].x
 
     # Other fingers: tip is above PIP joint (smaller y means higher in image)
-    fingers.append(lm[8].y < lm[6].y)   # Index
-    fingers.append(lm[12].y < lm[10].y) # Middle
-    fingers.append(lm[16].y < lm[14].y) # Ring
-    fingers.append(lm[20].y < lm[18].y) # Pinky
+    index_up = landmarks[8].y < landmarks[6].y
+    middle_up = landmarks[12].y < landmarks[10].y
+    ring_up = landmarks[16].y < landmarks[14].y
+    pinky_up = landmarks[20].y < landmarks[18].y
 
-    return fingers
+    return [thumb_up, index_up, middle_up, ring_up, pinky_up]
 
 
 def main():
+    if not ensure_model():
+        return
+
+    landmarker = create_landmarker()
+
     cap = cv2.VideoCapture(0)
-
-    mp_hands = mp.solutions.hands
-    mp_drawing = mp.solutions.drawing_utils
-
-    # Configure MediaPipe Hands
-    hands = mp_hands.Hands(
-        max_num_hands=1,
-        min_detection_confidence=0.7,
-        min_tracking_confidence=0.6
-    )
+    if not cap.isOpened():
+        print("Error: Could not open webcam.")
+        print("If you have multiple cameras, try VideoCapture(1).")
+        landmarker.close()
+        return
 
     canvas = None
     prev_point = None
@@ -58,20 +99,20 @@ def main():
         if canvas is None:
             canvas = np.zeros_like(frame)
 
-        # Process frame with MediaPipe (expects RGB)
+        # Process frame with MediaPipe Tasks (expects RGB)
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = hands.process(rgb)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        timestamp_ms = int(time.monotonic() * 1000)
+        result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-        if results.multi_hand_landmarks:
-            hand_landmarks = results.multi_hand_landmarks[0]
-            handedness_label = results.multi_handedness[0].classification[0].label
+        if result.hand_landmarks:
+            landmarks = result.hand_landmarks[0]
+            if result.handedness and result.handedness[0]:
+                handedness_label = result.handedness[0][0].category_name
+            else:
+                handedness_label = "Right"
 
-            # Draw landmarks for visual feedback (optional)
-            mp_drawing.draw_landmarks(
-                frame, hand_landmarks, mp_hands.HAND_CONNECTIONS
-            )
-
-            fingers = get_fingers_up(hand_landmarks, handedness_label)
+            fingers = get_fingers_up(landmarks, handedness_label)
 
             thumb_up, index_up, middle_up, ring_up, pinky_up = fingers
 
@@ -80,7 +121,7 @@ def main():
             fist = not any(fingers)
 
             # Get index finger tip position
-            tip = hand_landmarks.landmark[8]
+            tip = landmarks[8]
             current_point = (int(tip.x * w), int(tip.y * h))
 
             if fist:
@@ -112,6 +153,7 @@ def main():
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
 
+    landmarker.close()
     cap.release()
     cv2.destroyAllWindows()
 
